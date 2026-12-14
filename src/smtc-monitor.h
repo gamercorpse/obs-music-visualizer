@@ -1,29 +1,20 @@
 #pragma once
-/*
- * SMTC (System Media Control) monitor.
- *
- * Uses the Windows runtime media control API (IMediaControl,
- * System.MediaControl) to discover every active playback session on the
- * machine. Spotify, Apple Music, Amazon Music, Windows Media Player and
- * most modern players all expose SMTC, so one API covers all four.
- *
- * The monitor polls at a modest interval and publishes the most interesting
- * session (priority: Spotify > Apple Music > Amazon Music > WMP > other)
- * into a thread-safe snapshot readable by OBS sources.
- */
 
 #include <string>
+#include <thread>
 #include <mutex>
+#include <atomic>
 
+#ifdef __cplusplus
+
+/* Metadata snapshot for the currently playing media session. */
 struct MusicTrackInfo {
-	std::wstring name;      /* Track title           */
-	std::wstring artist;    /* Artist                */
-	std::wstring album;     /* Album                 */
-	std::wstring app;       /* e.g. "Spotify"        */
-	std::wstring thumb_uri; /* Album art (content URI)*/
+	std::wstring name;
+	std::wstring artist;
+	std::wstring album;
+	std::wstring app;   /* e.g. "Spotify", "Apple Inc.", "Amazon Music" */
+	std::wstring thumb_uri;
 	bool playing = false;
-
-	bool empty() const { return name.empty() && artist.empty(); }
 };
 
 class SmtcMonitor {
@@ -34,22 +25,20 @@ public:
 	void start();
 	void stop();
 
-	/* Thread-safe snapshot copy. */
 	MusicTrackInfo get_current() const;
 
 private:
 	void run_loop();
 	void scan_once();
 
-	bool m_initialized = false;
-	bool m_running = false;
-	std::thread m_thread;
 	mutable std::mutex m_mutex;
 	MusicTrackInfo m_current;
-	DWORD m_last_change_tick = 0;
+	std::atomic<bool> m_running{false};
+	std::thread m_thread;
 };
 
-/* C-linkage helpers used by the source module. */
+#endif /* __cplusplus */
+
 #ifdef __cplusplus
 extern "C" {
 #endif

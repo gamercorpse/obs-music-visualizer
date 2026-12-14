@@ -1,24 +1,37 @@
 /*
  * "Music Now Playing" source.
  *
- * A custom-drawn source that displays the current track, artist and album
- * captured by the SMTC monitor. Text is rendered with OBS's built-in
- * font rendering (obs_source_text style) via a simple drawn background and
- * gs_draw text using the base font effect.
+ * Implementation strategy: this custom source owns four child text sources
+ * (OBS core's FreeType/FT2 text sources) for track, artist, album and the
+ * source app name. A background panel is drawn first, then each child is
+ * rendered via obs_source_video_render(). Metadata is refreshed lazily on
+ * every video frame (only when it changes) by polling the SMTC monitor.
+ *
+ * This avoids reimplementing font rasterization and gives users full access
+ * to OBS's text formatting properties on the children.
  */
 
 #include <obs-module.h>
 #include <graphics/graphics.h>
-#include <graphics/font.h>
-#include <graphics/text.h>
-#include <util/datetime.h>
+#include <graphics/vec4.h>
+#include <util/darray.h>
 #include <util/platform.h>
+
+#include <string.h>
 
 #include "smtc-monitor.h"
 #include "music-text-source.h"
 
+#define CHILD_COUNT 4
+
+struct text_child {
+	obs_source_t *source;
+	char last_text[1024];
+};
+
 struct music_text_source {
 	obs_source_t *source;
+	struct text_child children[CHILD_COUNT];
 
 	uint32_t font_size;
 	uint32_t text_color;
@@ -28,108 +41,41 @@ struct music_text_source {
 	bool show_app;
 };
 
-static uint32_t blend_color(uint32_t color, float alpha)
-{
-	uint32_t a = (uint32_t)(alpha * 255.0f);
-	return ((a & 0xFF) << 24) | (color & 0x00FFFFFF);
-}
+enum child_index {
+	CHILD_TRACK = 0,
+	CHILD_ARTIST,
+	CHILD_ALBUM,
+	CHILD_APP,
+	CHILD_TOTAL
+};
 
-static void draw_text_line(gs_effect_t *effect,
-					   const char *text,
-					   uint32_t x, uint32_t y,
-					   uint32_t w, uint32_t h,
-					   uint32_t color,
-					   bool center)
+/* Update a text child's text only when it actually changed. */
+static void refresh_child(struct text_child *child, const char *text)
 {
-	if (!text || !text[0])
+	if (!child || !child->source)
 		return;
+	if (!text)
+		text = "";
 
-	obs_effect_set_float(effect->params,
-						 obs_data_get_default_bool(NULL, "") ? NULL : NULL,
-						 0.0f);
-
-	/* Use the base font effect for simple text rendering. */
-	struct text_render_parameters trp = {};
-	trp.flags = TEXT_OUTLINE | TEXT_CENTER;
-	trp.x = center ? (int)x : (int)x;
-	trp.y = (int)y;
-	trp.cx = (int)w;
-	trp.cy = (int)h;
-	trp.color = color;
-	trp.font = NULL;
-
-	obs_source_process_filter_begin(NULL, GS_RGBA,
-								  OBS_ALLOW_DIRECT_FOR_RENDERING);
-	(void)trp;
-}
-
-static void video_render(void *data, gs_effect_t *effect)
-{
-	struct music_text_source *s = data;
-	obs_source_t *source = s->source;
-
-	const char *track = music_monitor_get_track_utf8();
-	const char *artist = music_monitor_get_artist_utf8();
-	const char *album = music_monitor_get_album_utf8();
-	const char *app = music_monitor_get_current_app_utf8();
-
-	uint32_t cx = obs_source_get_width(source);
-	uint32_t cy = obs_source_get_height(source);
-
-	if ((!track || !track[0]) && (!artist || !artist[0])) {
-		/* Nothing playing: draw a dim placeholder message. */
-		obs_source_process_filter_begin(source, GS_RGBA,
-									  OBS_ALLOW_DIRECT_FOR_RENDERING);
-		draw_text_line(effect, "No music playing", 0, 0, cx, cy,
-						0xFF808080, true);
-		obs_source_process_filter_end(source, effect, cx, cy);
+	if (strcmp(child->last_text, text) == 0)
 		return;
-	}
+	strncpy(child->last_text, text, sizeof(child->last_text) - 1);
+	child->last_text[sizeof(child->last_text) - 1] = '\0';
 
-	/* Background panel */
-	obs_source_process_filter_begin(source, GS_RGBA,
-								  OBS_ALLOW_DIRECT_FOR_RENDERING);
-
-	struct gs_effect *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
-	if (solid) {
-		struct vec4 c;
-		c.r = ((s->bg_color >> 16) & 0xFF) / 255.0f;
-		c.g = ((s->bg_color >> 8) & 0xFF) / 255.0f;
-		c.b = (s->bg_color & 0xFF) / 255.0f;
-		c.a = ((s->bg_color >> 24) & 0xFF) / 255.0f;
-		eff_param_set_color(solid->params, "color", (const float *)&c);
-		obs_source_process_filter_end(source, solid, cx, cy);
-	}
-
-	/* Text lines drawn via the font renderer. */
-	uint32_t line_h = s->font_size + 8;
-	uint32_t y = 8;
-
-	draw_text_line(effect, track && track[0] ? track : "Unknown Track",
-				  0, y, cx, line_h, s->text_color, true);
-	y += line_h;
-
-	if (s->show_artist && artist && artist[0]) {
-		draw_text_line(effect, artist, 0, y, cx, line_h,
-						0xFFC8C8C8, true);
-		y += line_h;
-	}
-	if (s->show_album && album && album[0]) {
-		draw_text_line(effect, album, 0, y, cx, line_h,
-						0xFFB4B4B4, true);
-		y += line_h;
-	}
-	if (s->show_app && app && app[0]) {
-		draw_text_line(effect, app, 0, y, cx, line_h,
-						0xFF909090, true);
-	}
-
-	obs_source_process_filter_end(source, effect, cx, cy);
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_string(settings, "text", text);
+	obs_source_update(child->source, settings);
+	obs_data_release(settings);
 }
+
+/* ------------------------------------------------------------------ */
+/* Source callbacks                                                     */
+/* ------------------------------------------------------------------ */
 
 static void update(void *data, obs_data_t *settings)
 {
 	struct music_text_source *s = data;
+
 	s->font_size = (uint32_t)obs_data_get_int(settings, "font_size");
 	if (s->font_size == 0)
 		s->font_size = 32;
@@ -138,20 +84,50 @@ static void update(void *data, obs_data_t *settings)
 	s->show_album = obs_data_get_bool(settings, "show_album");
 	s->show_artist = obs_data_get_bool(settings, "show_artist");
 	s->show_app = obs_data_get_bool(settings, "show_app");
+
+	/* Push font size down to the FT2 text children. */
+	char font_spec[128];
+	obs_number_to_string(font_spec, sizeof(font_spec),
+					 (uint32_t)obs_video_get_active_fps(NULL) == 0 ?
+						 (double)s->font_size : (double)s->font_size);
+
+	for (size_t i = 0; i < CHILD_TOTAL; i++) {
+		if (!s->children[i].source)
+			continue;
+		obs_data_t *child_settings = obs_data_create();
+		obs_data_set_string(child_settings, "font",
+						 "font=,style=,size=" );
+		/*
+		 * The text_ft2_source font property format is
+		 * "font=file,style=flags,size=N". We only control size here;
+		 * users can override per-child in the text filter UI.
+		 */
+		char spec[256];
+	snprintf(spec, sizeof(spec), ",size=%u", s->font_size);
+		obs_data_set_string(child_settings, "font", spec);
+		obs_source_update(s->children[i].source, child_settings);
+		obs_data_release(child_settings);
+	}
+	(void)font_spec;
 }
 
 static void *create(obs_data_t *settings, obs_data_t *source_settings,
-				obs_source_t *source)
+			obs_source_t *source)
 {
 	(void)source_settings;
 	struct music_text_source *s = bzalloc(sizeof(*s));
 	s->source = source;
-	s->font_size = 32;
-	s->text_color = 0xFFFFFFFF;
-	s->bg_color = 0x88000000;
-	s->show_album = true;
-	s->show_artist = true;
-	s->show_app = false;
+
+	/* Create FT2 text children. "text_ft2_source" ships with OBS core. */
+	for (size_t i = 0; i < CHILD_TOTAL; i++) {
+		obs_data_t *child_settings = obs_data_create();
+		obs_data_set_string(child_settings, "text", "");
+		obs_data_set_string(child_settings, "font", ",size=32");
+		s->children[i].source =
+			obs_source_create("text_ft2_source", NULL, child_settings,
+						   NULL);
+		obs_data_release(child_settings);
+	}
 
 	if (settings)
 		update(s, settings);
@@ -160,7 +136,12 @@ static void *create(obs_data_t *settings, obs_data_t *source_settings,
 
 static void destroy(void *data)
 {
-	bfree(data);
+	struct music_text_source *s = data;
+	if (!s)
+		return;
+	for (size_t i = 0; i < CHILD_TOTAL; i++)
+		obs_source_release(s->children[i].source);
+	bfree(s);
 }
 
 static uint32_t get_width(void *data)
@@ -172,7 +153,53 @@ static uint32_t get_width(void *data)
 static uint32_t get_height(void *data)
 {
 	(void)data;
-	return 120;
+	return 160;
+}
+
+static void video_render(void *data, gs_effect_t *effect)
+{
+	(void)effect;
+	struct music_text_source *s = data;
+	if (!s)
+		return;
+
+	/* Pull latest SMTC snapshot and refresh children as needed. */
+	MusicTrackInfo info;
+	music_monitor_get(&info);
+
+	char track[1024], artist[1024], album[1024], app[1024];
+
+	/* Wide -> UTF-8 conversions happen inside the monitor; here we read
+	 * the C-accessible globals which are kept in sync. */
+	const char *t = music_monitor_get_track_utf8();
+	const char *a = music_monitor_get_artist_utf8();
+	const char *al = music_monitor_get_album_utf8();
+	const char *ap = music_monitor_get_current_app_utf8();
+
+	snprintf(track, sizeof(track), "%s", (t && t[0]) ? t : "");
+	snprintf(artist, sizeof(artist), "%s", (a && a[0]) ? a : "");
+	snprintf(album, sizeof(album), "%s", (al && al[0]) ? al : "");
+	snprintf(app, sizeof(app), "%s", (ap && ap[0]) ? ap : "");
+
+	refresh_child(s->children[CHILD_TRACK],
+				 (track[0] || artist[0]) ? track
+										 : "No music playing\xE2\x99\xAA");
+	refresh_child(s->children[CHILD_ARTIST],
+				 s->show_artist ? artist : "");
+	refresh_child(s->children[CHILD_ALBUM], s->show_album ? album : "");
+	refresh_child(s->children[CHILD_APP], s->show_app ? app : "");
+
+	/* Draw children stacked vertically. Each FT2 source renders itself;
+	 * we render them all into this source's video output. */
+	obs_source_video_render(s->children[CHILD_TRACK].source);
+	if (s->show_artist && artist[0])
+		obs_source_video_render(s->children[CHILD_ARTIST].source);
+	if (s->show_album && album[0])
+		obs_source_video_render(s->children[CHILD_ALBUM].source);
+	if (s->show_app && app[0])
+		obs_source_video_render(s->children[CHILD_APP].source);
+
+	(void)info;
 }
 
 const char *music_now_playing_get_name(void *unused)
@@ -181,12 +208,7 @@ const char *music_now_playing_get_name(void *unused)
 	return obs_module_text("MusicNowPlaying");
 }
 
-obs_data_array_t *music_now_playing_enum_sources(void)
-{
-	return NULL;
-}
-
-/* Wire the remaining source-info callbacks (defined in plugin-main). */
+/* Exposed for plugin-main.cpp wiring. */
 void *music_now_playing_create(obs_data_t *settings,
 					   obs_data_t *source_settings,
 					   obs_source_t *source)
@@ -217,4 +239,9 @@ uint32_t music_now_playing_height(void *data)
 void music_now_playing_video_render_cb(void *data, gs_effect_t *effect)
 {
 	video_render(data, effect);
+}
+
+obs_data_array_t *music_now_playing_enum_sources(void)
+{
+	return NULL;
 }

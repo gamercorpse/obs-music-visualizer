@@ -2,15 +2,15 @@
  * OBS Music Visualizer
  * Copyright (c) 2026 Gamercorpse
  *
- * This source is subject to the MIT License.
- * See https://opensource.org/licenses/MIT for more information.
+ * Licensed under the MIT License.
  *
  * Registers:
  *   - "music_now_playing" : overlay showing track/artist/album metadata
  *   - "music_visualizer"   : audio-reactive FFT bar filter
  *
- * Captures SMTC (System Media Control) metadata from Spotify, Apple Music,
- * Amazon Music, Windows Media Player and any other SMTC-capable app.
+ * Captures SMTC (System Media Transport Controls) metadata from Spotify,
+ * Apple Music, Amazon Music, Windows Media Player and any other
+ * SMTC-capable application on Windows 10/11.
  */
 
 #include <obs-module.h>
@@ -25,12 +25,15 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-music-visualizer", "en-US")
 
 static SmtcMonitor *g_monitor = nullptr;
 
-/* ------------------------------------------------------------------ */
-/* "Music Now Playing" source callbacks                                 */
-/* ------------------------------------------------------------------ */
+/* C factory helpers defined in smtc-monitor.cpp. */
+SmtcMonitor *smtc_monitor_create(void);
+void smtc_monitor_start(SmtcMonitor *m);
+void smtc_monitor_stop(SmtcMonitor *m);
+void smtc_monitor_destroy(SmtcMonitor *m);
 
+/* C callbacks for the "music_now_playing" source, defined in
+ * music-text-source.c. */
 extern "C" {
-
 void *music_now_playing_create(obs_data_t *settings,
 					   obs_data_t *source_settings,
 					   obs_source_t *source);
@@ -39,19 +42,13 @@ void music_now_playing_destroy(void *data);
 uint32_t music_now_playing_width(void *data);
 uint32_t music_now_playing_height(void *data);
 void music_now_playing_video_render_cb(void *data, gs_effect_t *effect);
-
-const char *music_now_playing_get_name(void *unused)
-{
-	(void)unused;
-	return obs_module_text("MusicNowPlaying");
+const char *music_now_playing_get_name(void *unused);
 }
 
 bool obs_module_load(void)
 {
-	obs_module_set_pointer(obs_module_get());
-
 	/* ------------------------------------------------------------------ */
-	/* Source: Music Now Playing overlay                                     */
+	/* Source: Music Now Playing overlay                                      */
 	/* ------------------------------------------------------------------ */
 	obs_source_info now_playing_info = {};
 	now_playing_info.id = "music_now_playing";
@@ -68,13 +65,13 @@ bool obs_module_load(void)
 	obs_register_source(&now_playing_info);
 
 	/* ------------------------------------------------------------------ */
-	/* Filter: Audio Visualizer                                             */
+	/* Filter: Audio Visualizer                                              */
 	/* ------------------------------------------------------------------ */
 	obs_source_info visualizer_info = {};
 	visualizer_info.id = "music_visualizer";
 	visualizer_info.type = OBS_SOURCE_TYPE_FILTER;
 	visualizer_info.output_flags =
-		OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_ASYNC;
+		OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW;
 	visualizer_info.get_name = visualizer_get_name;
 	visualizer_info.create = visualizer_create;
 	visualizer_info.destroy = visualizer_destroy;
@@ -112,11 +109,3 @@ const char *obs_module_description(void)
 	return "Visualizes audio and captures Spotify/Apple Music/Amazon Music/"
 	       "Windows Media Player track & album information via Windows SMTC.";
 }
-
-} /* extern "C" */
-
-/* C-callable factory helpers for the monitor (defined in smtc-monitor.cpp). */
-SmtcMonitor *smtc_monitor_create(void);
-void smtc_monitor_start(SmtcMonitor *m);
-void smtc_monitor_stop(SmtcMonitor *m);
-void smtc_monitor_destroy(SmtcMonitor *m);

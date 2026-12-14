@@ -1,70 +1,86 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(obs-music-visualizer VERSION 1.0.0)
+project(obs-music-visualizer VERSION 0.1.0)
 
 # ---------------------------------------------------------------------------
-# OBS Music Visualizer
-#   * Captures now-playing track / album metadata from any app that exposes
-#     the Windows SMTC (System Media Control / Transport Controls) contract:
-#     Spotify, Apple Music, Amazon Music, Windows Media Player, etc.
-#   * Provides an audio-reactive FFT visualizer filter for any OBS source.
-#   * Provides a "Music Now Playing" browser-less overlay source.
+# Options
 # ---------------------------------------------------------------------------
+option(BUILD_UI "Build with Qt user interface" OFF)
 
-if(NOT DEFINED LIBOBS_API_DIR)
-  set(LIBOBS_API_DIR "" CACHE PATH "Path to libobs headers")
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+	set(CMAKE_BUILD_TYPE "RelWithDebInfo" CACHE STRING "" FORCE)
 endif()
 
-find_package(libobs REQUIRED)
-
-option(BUILD_UI "Build UI helpers" OFF)
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_C_STANDARD 11)
-
-include_directories(
-  ${LIBOBS_INCLUDE_DIR}
-  ${LIBOBS_INCLUDE_DIR}/../UI/frontend-utils
-  src)
-
-if(MSVC)
-  add_compile_options(/utf-8 /W3 /MP)
-  add_definitions(-DUNICODE -D_UNICODE -D_CRT_SECURE_NO_WARNINGS)
-  set(OBS_DEPS libobs obs)
+# ---------------------------------------------------------------------------
+# Find libobs / OBS frontends
+# ---------------------------------------------------------------------------
+if(ENABLE_FRONTEND)
+	find_package(obs-studio REQUIRED)
 else()
-  add_compile_options(-Wall -Wextra -fPIC -fvisibility=hidden)
-  set(OBS_DEPS obs)
+	find_package(Libobs REQUIRED)
 endif()
 
-file(GLOB PLUGIN_SOURCES
-  src/plugin-main.cpp
-  src/smtc-monitor.cpp
-  src/music-text-source.c
-  src/visualizer-filter.c)
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+set(PLUGIN_SOURCES
+	src/plugin-main.cpp
+	src/smtc-monitor.cpp
+	src/music-text-source.c
+	src/visualizer-filter.c
+)
 
-file(GLOB PLUGIN_HEADERS
-  src/smtc-monitor.h
-  src/music-text-source.h
-  src/visualizer-filter.h)
+add_library(obs-music-visualizer MODULE ${PLUGIN_SOURCES})
 
-add_library(obs-music-visualizer MODULE ${PLUGIN_SOURCES} ${PLUGIN_HEADERS})
+target_include_directories(obs-music-visualizer PRIVATE
+	src
+	${LIBOBS_INCLUDE_DIR}
+	${LIBOBS_HEADERS_DIR}
+)
 
-target_link_libraries(obs-music-visualizer
-  ${OBS_DEPS}
-  mfplat mfuuid ksuser winmm ole32 dmoguids msdmo)
+# C++20 for WinRT/SMTC co_await-free usage; Windows-only plugin.
+set_target_properties(obs-music-visualizer PROPERTIES
+	C_STANDARD 11
+	CXX_STANDARD 20
+	CXX_STANDARD_REQUIRED ON
+	POSITION_INDEPENDENT_CODE ON
+	PREFIX ""
+)
 
-if(MSVC)
-  target_precompile_headers(obs-music-visualizer PRIVATE <windows.h>)
-  set_target_properties(obs-music-visualizer PROPERTIES
-    PREFIX ""
-    SUFFIX ".dll")
-else()
-  set_target_properties(obs-music-visualizer PROPERTIES
-    PREFIX ""
-    SUFFIX ".so")
-  target_link_libraries(obs-music-visualizer pthread)
-endif()
+target_compile_definitions(obs-music-visualizer PRIVATE
+	UNICODE
+	_UNICODE
+	WIN32
+	_WIN32_WINNT=0x0A00
+	NOMINMAX
+)
 
-install_target()
+target_link_libraries(obs-music-visualizer PRIVATE
+	libobs
+)
 
-set(CMAKE_INSTALL_PREFIX "${CMAKE_BINARY_DIR}")
+# WinRT: the Windows SDK provides Windows.Media.Control; link the runtime
+# libraries needed for C++/WinRT projections.
+target_link_libraries(obs-music-visualizer PRIVATE
+	windowsapp
+	onecore
+)
+
+set_target_properties(obs-music-visualizer PROPERTIES
+	PREFIX ""
+	SUFFIX ".obs-plugin"
+)
+
+# ---------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------
+install(TARGETS obs-music-visualizer
+	LIBRARY DESTINATION obs-plugins
+)
+
+# Locale files
+install(DIRECTORY data/locale DESTINATION share/obs-music-visualizer)
+
+# CPack for installers
+set(CPACK_PACKAGE_FILE_NAME "obs-music-visualizer-${PROJECT_VERSION}-windows-x64")
+include(CPack)

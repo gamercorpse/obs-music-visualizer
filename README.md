@@ -1,63 +1,57 @@
 # OBS Music Visualizer
 
-An OBS Studio plugin that:
+An OBS Studio plugin (Windows) that:
 
-- **Captures music metadata** (track title, artist, album, album art) from any
-  app that uses the Windows SMTC (System Media Control) contract:
-  - Spotify
-  - Apple Music
-  - Amazon Music
-  - Windows Media Player
-  - Browsers streaming music, and anything else exposing transport controls
+1. **Visualizes sound** — an audio-reactive FFT bar visualizer you can attach
+   as a filter to Desktop Audio, any app audio source, or a media source.
+2. **Captures music metadata** — reads Windows SMTC (System Media Transport
+   Controls) to show **Track, Artist, Album and source app** for:
+   - Spotify
+   - Apple Music
+   - Amazon Music
+   - Windows Media Player / Media Player (new)
+   - …and any other app that registers SMTC transport controls.
 
-- **Visualizes audio in real time** with a dependency-free FFT:
-  - Frequency bars (log-ish grouping, configurable bar count)
-  - Optional waveform mode
-  - Attach it as a filter to *any* audio source (desktop audio, app audio, etc.)
+## Requirements
+
+- Windows 10 (build 19041+) or Windows 11
+- OBS Studio 30+
+- Visual Studio 2022 with the *Desktop development with C++* workload
+- CMake 3.16+
+- OBS source (to build against `libobs`), or prebuilt `obs-studio` libobs
+  dev package
 
 ## Building
 
-### Prerequisites
-
-- Windows 10/11 SDK with C++ workload
-- CMake 3.16+
-- [obs-studio](https://github.com/obsproject/obs-studio) source (for headers)
-  or the OBS `obs.dll` import library + headers
-- Visual Studio 2022 (MSVC) recommended
-
-### Build steps
-
 ```powershell
-cmake -B build -G "Visual Studio 17 2022" -A x64 `
-  -DLIBOBS_API_DIR="C:/path/to/obs-studio/libobs"
-cmake --build build --config Release
+git clone https://github.com/gamercorpse/obs-music-visualizer
+cd obs-music-visualizer
+cmake -B build -DCMAKE_PREFIX_PATH="C:/obs-studio/deps/w64/lib/cmake" \
+    -DENABLE_FRONTEND=OFF
+cmake --build build --config RelWithDebInfo
 ```
 
-Install the resulting `obs-music-visualizer.dll` into:
+The result is `obs-music-visualizer.obs-plugin` — rename/keep the extension
+and copy it into `%APPDATA%/obs-studio/plugins/obs-music-visualizer/bin/64bit/`.
 
-```
-%APPDATA%\obs-studio\plugins\64bit\obs-music-visualizer\
-```
+## Using
 
-along with the `locale/` folder.
+- **Sources → Music Now Playing**: adds the track/artist/album overlay.
+  Metadata updates automatically whenever the playing track changes in any
+  SMTC app. When several apps are active, Spotify wins, then Apple Music,
+  Amazon Music, Windows Media Player.
+- **Filters → Music Visualizer**: attach to Desktop Audio or any audio
+  source. Renders log-spaced FFT bars with configurable count, color,
+  smoothing and mirroring.
 
-## Usage
+## Architecture
 
-1. **Now Playing overlay**: Add the *Music Now Playing* source to your scene.
-   It shows the current track/artist/album whenever any supported player is
-   playing.
-2. **Audio visualization**: Add the *Audio Visualizer (Music)* filter to any
-   audio source (e.g. Desktop Audio capture) and configure bar count, colors,
-   smoothing, etc.
-
-## How metadata capture works
-
-All four target players (Spotify, Apple Music, Amazon Music, Windows Media
-Player) expose playback info through the Windows SMTC API
-(`Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager`).
-The plugin polls session state at 2 Hz and publishes the highest-priority
-active session (Spotify > Apple Music > Amazon Music > Windows Media Player)
-into a thread-safe snapshot that OBS sources read.
+| File | Purpose |
+|---|---|
+| `src/smtc-monitor.cpp/.h` | Background thread polling `GlobalSystemMediaTransportControlsSessionManager` (WinRT) every 500 ms; publishes UTF-8 snapshots via C API. |
+| `src/music-text-source.c` | Custom drawn source that owns four FT2 text children (track/artist/album/app) and refreshes them lazily per frame. |
+| `src/visualizer-filter.c` | Source filter: ring-buffer of audio, self-contained radix-2 FFT (2048-pt, Hann window), log-spaced bar magnitudes with exponential smoothing. |
+| `src/plugin-main.cpp` | Module load/unload, source/filter registration. |
 
 ## License
 
