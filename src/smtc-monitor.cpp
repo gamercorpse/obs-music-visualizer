@@ -1,6 +1,7 @@
 #include "smtc-monitor.h"
 
 #include <windows.h>
+#include <objbase.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Foundation.h>
@@ -9,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <stdexcept>
 
 using namespace winrt;
 using namespace Windows::Media::Control;
@@ -30,18 +32,48 @@ static std::string w2u(const std::wstring &w)
 	if (w.empty())
 		return std::string();
 	int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(),
-								  nullptr, 0, nullptr, nullptr);
+					  nullptr, 0, nullptr, nullptr);
 	if (len <= 0)
 		return std::string();
 	std::string s((size_t)len, '\0');
 	WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], len,
-						nullptr, nullptr);
+			    nullptr, nullptr);
 	return s;
 }
 
 static void set_cstr(char *dst, size_t cap, const std::string &s)
 {
 	strncpy_s(dst, cap, s.c_str(), _TRUNCATE);
+}
+
+/* ------------------------------------------------------------------ */
+/* Blocking wait for a WinRT async operation.                          */
+/*                                                                      */
+/* C++/WinRT's IAsyncOperation<T> has no std::future-style ".get()".   */
+/* We block the calling thread on an event that the Completed handler   */
+/* signals, then pull the result via GetResults(). This runs on our own */
+/* MTA monitor thread, so blocking here is safe.                        */
+/* ------------------------------------------------------------------ */
+
+template <typename T>
+static T wait_async(const winrt::Windows::Foundation::IAsyncOperation<T> &async)
+{
+	if (!async)
+		return T{};
+
+	HANDLE ev = CreateEventEx(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
+	if (!ev)
+		throw std::runtime_error("CreateEventEx failed");
+
+	async.Completed([&ev](auto, auto) { SetEvent(ev); });
+
+	DWORD wait = WaitForSingleObject(ev, 10000);
+	CloseHandle(ev);
+
+	if (wait != WAIT_OBJECT_0)
+		throw std::runtime_error("WinRT async operation timed out");
+
+	return async.GetResults();
 }
 
 /* ------------------------------------------------------------------ */
@@ -94,8 +126,21 @@ void SmtcMonitor::stop()
 
 void SmtcMonitor::run_loop()
 {
-	/* Initialize WinRT apartment for this thread. */
-	winrt::init_apartment(winrt::apartment_type::multi_threaded);
+	/*
+	 * Initialize COM for this thread as multi-threaded (MTA).
+	 * We use plain CoInitializeEx rather than the C++/WinRT
+	 * init_apartment helper so we don't depend on a specific
+	 * SDK header version. WinRT runtime classes work fine on an
+	 * MTA-initialized thread.
+	 */
+	HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	bool com_initialized = SUCCEEDED(hr);
+
+	if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+		blog(LOG_ERROR, "SMTC monitor: CoInitializeEx failed (0x%08X)",
+		     (unsigned)hr);
+		return;
+	}
 
 	try {
 		while (m_running) {
@@ -111,14 +156,15 @@ void SmtcMonitor::run_loop()
 		blog(LOG_ERROR, "SMTC monitor failed with standard exception");
 	}
 
-	winrt::uninit_apartment();
+	if (com_initialized)
+		CoUninitialize();
 }
 
 void SmtcMonitor::scan_once()
 {
 	try {
 		GlobalSystemMediaTransportControlsSessionManager mgr =
-			GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+			wait_async(GlobalSystemMediaTransportControlsSessionManager::RequestAsync());
 
 		auto sessions = mgr.GetSessions();
 
@@ -129,12 +175,11 @@ void SmtcMonitor::scan_once()
 			auto session = sessions.GetAt(i);
 
 			auto playback = session.GetPlaybackInfo();
-			auto props = session.TryGetMediaPropertiesAsync().get();
+			auto props = wait_async(session.TryGetMediaPropertiesAsync());
 
 			std::wstring app_name;
 			try {
-				app_name = winrt::to_hstring(
-					session.SourceAppUserModelId());
+				app_name = session.SourceAppUserModelId();
 			} catch (...) {
 				app_name = L"Unknown";
 			}
