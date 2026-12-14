@@ -19,7 +19,7 @@ using namespace Windows::Media::Control;
 
 static SmtcMonitor *g_smtc_monitor = nullptr;
 
-static char g_app_utf8[512] = "No music playing";
+static char g_app_utf8[512] = "";
 static char g_track_utf8[512] = "";
 static char g_artist_utf8[512] = "";
 static char g_album_utf8[512] = "";
@@ -33,7 +33,7 @@ static std::string w2u(const std::wstring &w)
 								  nullptr, 0, nullptr, nullptr);
 	if (len <= 0)
 		return std::string();
-	std::string s(len, '\0');
+	std::string s((size_t)len, '\0');
 	WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], len,
 						nullptr, nullptr);
 	return s;
@@ -55,8 +55,7 @@ static int app_priority(const std::wstring &display_name)
 
 	if (n.find(L"spotify") != std::wstring::npos)
 		return 100;
-	if (n.find(L"apple music") != std::wstring::npos ||
-		n.find(L"apple") != std::wstring::npos)
+	if (n.find(L"apple") != std::wstring::npos)
 		return 90;
 	if (n.find(L"amazon") != std::wstring::npos)
 		return 80;
@@ -78,6 +77,8 @@ SmtcMonitor::~SmtcMonitor()
 
 void SmtcMonitor::start()
 {
+	if (m_running)
+		return;
 	m_running = true;
 	m_thread = std::thread(&SmtcMonitor::run_loop, this);
 }
@@ -97,24 +98,17 @@ void SmtcMonitor::run_loop()
 	winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
 	try {
-		/*\n		 * System Media Control runtime activation.
-		 * GlobalSystemMediaTransportControlsSessionManager gives access to
-		 * every media session on the system (Spotify, Apple Music, Amazon
-		 * Music, Windows Media Player, browsers, ...).
-		 */
-		GlobalSystemMediaTransportControlsSessionManager mgr =
-			GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-
-		mgr.CurrentChanged([](auto &&...){
-			/* Sessions may come and go; the poll loop below picks them up. */
-		});
-
 		while (m_running) {
 			scan_once();
-			Sleep(500);
+
+			/* Sleep in small increments so stop() is responsive. */
+			for (int i = 0; i < 10 && m_running; i++)
+				Sleep(50);
 		}
 	} catch (const winrt::hresult_error &e) {
 		blog(LOG_ERROR, "SMTC monitor failed: %ls", e.message().c_str());
+	} catch (const std::exception &) {
+		blog(LOG_ERROR, "SMTC monitor failed with standard exception");
 	}
 
 	winrt::uninit_apartment();
@@ -139,8 +133,8 @@ void SmtcMonitor::scan_once()
 
 			std::wstring app_name;
 			try {
-				auto source_app = session.SourceAppUserModelId();
-				app_name = winrt::to_hstring(source_app);
+				app_name = winrt::to_hstring(
+					session.SourceAppUserModelId());
 			} catch (...) {
 				app_name = L"Unknown";
 			}
@@ -152,22 +146,21 @@ void SmtcMonitor::scan_once()
 			info.app = app_name;
 			info.playing = playback.IsPlaying();
 
-			/* Album art: pull the first thumbnail as a storage stream URI. */
+			/*
+			 * Album art: SMTC exposes thumbnails as RandomAccessStreams.
+			 * Full extraction (writing to a cache file) is a planned
+			 * enhancement; for now we record whether art exists.
+			 */
 			try {
 				auto thumbs = props.Thumbnails();
-				if (thumbs.Size() > 0) {
-					auto deferral = thumbs.GetDeferral();
-					info.thumb_uri = winrt::to_hstring(
-						thumbs.GetAt(0).GetStream().StartsWithUri() ?
-							std::wstring(L"") : std::wstring(L""));
-					/* URI extraction below in real use; keep placeholder safe. */
-					deferral.Complete();
-				}
+				info.thumb_uri = thumbs.Size() > 0 ? L"available" : L"";
 			} catch (...) {
+				info.thumb_uri = L"";
 			}
 
 			int prio = app_priority(info.app);
-			if (prio > best_priority || (info.playing && !best.playing)) {
+			if (prio > best_priority ||
+				(prio == best_priority && info.playing && !best.playing)) {
 				best_priority = prio;
 				best = info;
 			}
@@ -209,35 +202,39 @@ MusicTrackInfo SmtcMonitor::get_current() const
 	return m_current;
 }
 
+/* ------------------------------------------------------------------ */
+/* C API used by the plugin module                                      */
+/* ------------------------------------------------------------------ */
+
 SmtcMonitor *smtc_monitor_create(void)
 {
-	g_smtc_monitor = new SmtcMonitor();
+	if (!g_smtc_monitor)
+		g_smtc_monitor = new SmtcMonitor();
 	return g_smtc_monitor;
 }
 
 void smtc_monitor_start(SmtcMonitor *m)
 {
-	if (m)
-		m->start();
+	(void)m;
+	if (g_smtc_monitor)
+		g_smtc_monitor->start();
 }
 
 void smtc_monitor_stop(SmtcMonitor *m)
 {
-	if (m)
-		m->stop();
+	(void)m;
+	if (g_smtc_monitor)
+		g_smtc_monitor->stop();
 }
 
 void smtc_monitor_destroy(SmtcMonitor *m)
 {
-	if (m == g_smtc_monitor) {
-		delete m;
+	(void)m;
+	if (g_smtc_monitor) {
+		delete g_smtc_monitor;
 		g_smtc_monitor = nullptr;
 	}
 }
-
-/* ------------------------------------------------------------------ */
-/* C API used by OBS sources                                           */
-/* ------------------------------------------------------------------ */
 
 extern "C" {
 

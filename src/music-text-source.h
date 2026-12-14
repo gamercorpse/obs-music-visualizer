@@ -1,5 +1,7 @@
 #pragma once
 
+#include <obs-module.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif

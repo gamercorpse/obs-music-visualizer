@@ -6,19 +6,15 @@
  * See https://opensource.org/licenses/MIT for more information.
  *
  * Registers:
- *   - "music_visualizer"      : audio-reactive FFT bar source/filter
- *   - "music_now_playing"     : overlay showing track/artist/album metadata
+ *   - "music_now_playing" : overlay showing track/artist/album metadata
+ *   - "music_visualizer"   : audio-reactive FFT bar filter
+ *
  * Captures SMTC (System Media Control) metadata from Spotify, Apple Music,
  * Amazon Music, Windows Media Player and any other SMTC-capable app.
  */
 
 #include <obs-module.h>
-#include <obs.hpp>
 #include <util/platform.h>
-#include <util/datetime.h>
-#include <thread>
-#include <atomic>
-#include <string>
 
 #include "smtc-monitor.h"
 #include "music-text-source.h"
@@ -27,12 +23,28 @@
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-music-visualizer", "en-US")
 
-static std::atomic<bool> g_monitor_running{false};
 static SmtcMonitor *g_monitor = nullptr;
 
-static void music_visualizer_load(void) { }
+/* ------------------------------------------------------------------ */
+/* "Music Now Playing" source callbacks                                 */
+/* ------------------------------------------------------------------ */
 
 extern "C" {
+
+void *music_now_playing_create(obs_data_t *settings,
+					   obs_data_t *source_settings,
+					   obs_source_t *source);
+void music_now_playing_update(void *data, obs_data_t *settings);
+void music_now_playing_destroy(void *data);
+uint32_t music_now_playing_width(void *data);
+uint32_t music_now_playing_height(void *data);
+void music_now_playing_video_render_cb(void *data, gs_effect_t *effect);
+
+const char *music_now_playing_get_name(void *unused)
+{
+	(void)unused;
+	return obs_module_text("MusicNowPlaying");
+}
 
 bool obs_module_load(void)
 {
@@ -47,10 +59,16 @@ bool obs_module_load(void)
 	now_playing_info.output_flags =
 		OBS_SOURCE_VIDEO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE;
 	now_playing_info.get_name = music_now_playing_get_name;
+	now_playing_info.create = music_now_playing_create;
+	now_playing_info.destroy = music_now_playing_destroy;
+	now_playing_info.update = music_now_playing_update;
+	now_playing_info.get_width = music_now_playing_width;
+	now_playing_info.get_height = music_now_playing_height;
+	now_playing_info.video_render = music_now_playing_video_render_cb;
 	obs_register_source(&now_playing_info);
 
 	/* ------------------------------------------------------------------ */
-	/* Source/Filter: Audio Visualizer                                       */
+	/* Filter: Audio Visualizer                                             */
 	/* ------------------------------------------------------------------ */
 	obs_source_info visualizer_info = {};
 	visualizer_info.id = "music_visualizer";
@@ -70,11 +88,9 @@ bool obs_module_load(void)
 	obs_register_source(&visualizer_info);
 
 	/* ------------------------------------------------------------------ */
-	/* Start the SMTC metadata monitor thread                                 */
+	/* Start the SMTC metadata monitor thread                                */
 	/* ------------------------------------------------------------------ */
 	g_monitor = smtc_monitor_create();
-	g_monitor_running.store(true);
-
 	smtc_monitor_start(g_monitor);
 
 	blog(LOG_INFO, "OBS Music Visualizer loaded (SMTC capture active)");
@@ -88,7 +104,6 @@ void obs_module_unload(void)
 		smtc_monitor_destroy(g_monitor);
 		g_monitor = nullptr;
 	}
-	g_monitor_running.store(false);
 	blog(LOG_INFO, "OBS Music Visualizer unloaded");
 }
 
@@ -99,3 +114,9 @@ const char *obs_module_description(void)
 }
 
 } /* extern "C" */
+
+/* C-callable factory helpers for the monitor (defined in smtc-monitor.cpp). */
+SmtcMonitor *smtc_monitor_create(void);
+void smtc_monitor_start(SmtcMonitor *m);
+void smtc_monitor_stop(SmtcMonitor *m);
+void smtc_monitor_destroy(SmtcMonitor *m);
